@@ -48,13 +48,40 @@ jobs:
           git fetch --depth=1 origin "$SOURCE_SHA"
           git checkout --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-          # Match the LuCI revision in the template's published 6.12 Wi-Fi manifest.
-          LUCI_SHA=a3920443f9ce7e524922177227879a8a78fd49aa
+          # Pin the feeds from the firmware already installed on the router.
           cp feeds.conf.default feeds.conf
-          sed -i "s|^src-git luci https://github.com/immortalwrt/luci.git$|&^$LUCI_SHA|" feeds.conf
-          grep -Fx "src-git luci https://github.com/immortalwrt/luci.git^$LUCI_SHA" feeds.conf
+          while read -r feed sha; do
+            sed -i -E "s|^src-git $feed ([^[:space:]]+)$|&^$sha|" feeds.conf
+          done <<'LOCK'
+          luci a3920443f9ce7e524922177227879a8a78fd49aa
+          nss_packages 0d970dbf0185e3f53709bd803e8a466598023c57
+          packages 7a34fbb3596b47fd6d6438263f2d3d578c8f5c7c
+          routing ea8633da9c461a9bdc62a0323439d31180762e03
+          sqm_scripts_nss 4b4ed8639229be5e70cf94b73cdf7dbc09e66d5d
+          telephony 06feffc2c154993f555b43756ef7db8e58225
+          video cad79c97f6aa54949a9a5846a8fb69924bc034e8
+          LOCK
           ./scripts/feeds update -a
-          test "$(git -C feeds/luci rev-parse HEAD)" = "$LUCI_SHA"
+          test "$(git -C feeds/packages rev-parse HEAD)" = 7a34fbb3596b47fd6d6438263f2d3d578c8f5c7c
+          # Backport OpenWrt packages PR 31426 / ttyd PR 1589 (libwebsockets 5.1).
+          pkg=feeds/packages/utils/ttyd
+          grep -Fx 'PKG_RELEASE:=1' "$pkg/Makefile"
+          sed -i 's/^PKG_RELEASE:=1$/PKG_RELEASE:=2/' "$pkg/Makefile"
+          test ! -e "$pkg/patches/110-run-libuv-loop-directly.patch"
+          mkdir -p "$pkg/patches"
+          cat > "$pkg/patches/110-run-libuv-loop-directly.patch" <<'PATCH'
+          --- a/src/server.c
+          +++ b/src/server.c
+          @@ -610,7 +610,7 @@ int main(int argc, char **argv) {
+               uv_signal_start(&signals[i], signal_cb, sig_nums[i]);
+             }
+          
+          -  lws_service(context, 0);
+          +  uv_run(server->loop, UV_RUN_DEFAULT);
+          
+             for (int i = 0; i < sig_count; i++) {
+               uv_signal_stop(&signals[i]);
+          PATCH
           git clone --depth 1 https://github.com/sbwml/openwrt_pkgs.git package/new/custom
           mv package/new/custom/{luci-app-netspeedtest,speedtest-cli} package/new/
           rm -rf package/new/custom
@@ -101,6 +128,20 @@ jobs:
         run: |
           make download -j8
           make -j"$(nproc)" || make -j1 V=s
+      - name: Collect standalone ttyd repair
+        working-directory: openwrt
+        run: |
+          mapfile -t packages < <(find bin/packages -type f -name 'ttyd-1.7.7-r2.apk')
+          test "${#packages[@]}" = 1
+          mkdir -p "$GITHUB_WORKSPACE/ttyd-repair"
+          cp "${packages[0]}" "$GITHUB_WORKSPACE/ttyd-repair/"
+          (cd "$GITHUB_WORKSPACE/ttyd-repair" && sha256sum ttyd-1.7.7-r2.apk > sha256sums)
+      - name: Upload standalone ttyd repair
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: qihoo-360v6-ttyd-repair
+          path: ttyd-repair/
+          if-no-files-found: error
       - name: Verify firmware and collect artifacts
         working-directory: openwrt
         run: |
@@ -114,6 +155,7 @@ jobs:
             manifests=("$target"/*-ipq60xx.manifest)
           fi
           test "${#manifests[@]}" = 1
+          grep -Fx 'ttyd - 1.7.7-r2' "${manifests[0]}"
           for pkg in $REQUIRED_PACKAGES; do
             awk -v pkg="$pkg" '$1==pkg { found=1; print } END { exit !found }' "${manifests[0]}"
           done
