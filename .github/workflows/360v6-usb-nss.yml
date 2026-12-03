@@ -1,0 +1,127 @@
+name: 360 V6 - NSS Wi-Fi and USB networking
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      SOURCE_SHA: 706e218f7091752c29097c42931623b42021d1c1
+      REQUIRED_PACKAGES: kmod-usb-net kmod-usb-net-rndis kmod-usb-net-cdc-ncm kmod-usb-net-cdc-ether kmod-usb-dwc3-qcom kmod-ath11k-ahb kmod-qca-nss-ecm nss-firmware-ipq60xx
+    steps:
+      - name: Free build disk space
+        uses: easimon/maximize-build-space@fc881a613ad2a34aca9c9624518214ebc21dfc0c # v10
+        with:
+          swap-size-mb: 1024
+          temp-reserve-mb: 100
+          root-reserve-mb: 2048
+          remove-dotnet: 'true'
+          remove-android: 'true'
+          remove-haskell: 'true'
+          remove-codeql: 'true'
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          curl --fail --silent --show-error --location https://build-scripts.immortalwrt.org/init_build_environment.sh -o "$RUNNER_TEMP/openwrt-init.sh"
+          sudo bash "$RUNNER_TEMP/openwrt-init.sh"
+          sudo apt-get install -y dos2unix libfuse-dev
+      - name: Get template's last released Wi-Fi build source and feeds
+        run: |
+          git init openwrt
+          cd openwrt
+          git remote add origin https://github.com/LiBwrt/openwrt-6.x.git
+          git fetch --depth=1 origin "$SOURCE_SHA"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          ./scripts/feeds update -a
+          git clone --depth 1 https://github.com/sbwml/openwrt_pkgs.git package/new/custom
+          mv package/new/custom/{luci-app-netspeedtest,speedtest-cli} package/new/
+          rm -rf package/new/custom
+          ./scripts/feeds install -a
+          bash "$GITHUB_WORKSPACE/libwrt.sh"
+      - name: Keep template packages and add USB drivers for 360 V6
+        working-directory: openwrt
+        run: |
+          cp "$GITHUB_WORKSPACE/configs/ipq60xx-6.12-wifi.config" .config
+          make defconfig
+          cp .config "$RUNNER_TEMP/baseline.config"
+          awk '!/^CONFIG_TARGET_DEVICE(_PACKAGES)?_qualcommax_ipq60xx_DEVICE_/ || /_DEVICE_qihoo_360v6=/' "$GITHUB_WORKSPACE/configs/ipq60xx-6.12-wifi.config" > .config
+          for pkg in $REQUIRED_PACKAGES; do
+            case "$pkg" in
+              kmod-usb-net|kmod-usb-net-rndis|kmod-usb-net-cdc-ncm|kmod-usb-net-cdc-ether)
+                printf 'CONFIG_PACKAGE_%s=y\n' "$pkg" >> .config ;;
+            esac
+          done
+          make defconfig
+          for symbol in TARGET_DEVICE_qualcommax_ipq60xx_DEVICE_qihoo_360v6 ATH11K_NSS_SUPPORT ATH11K_MEM_PROFILE_512M IPQ_MEM_PROFILE_512 NSS_FIRMWARE_VERSION_12_2; do
+            grep -Fx "CONFIG_${symbol}=y" .config
+          done
+          for pkg in $REQUIRED_PACKAGES; do
+            grep -Fx "CONFIG_PACKAGE_$pkg=y" .config
+          done
+          # Only compare packages configured explicitly by the template; other devices' defaults can disappear.
+          python3 - <<'PY'
+          import os, pathlib, re
+          def load(p):
+              return dict(re.findall(r'^(CONFIG_PACKAGE_[^=\s]+)=([ym])$', pathlib.Path(p).read_text(), re.M))
+          requested = load(pathlib.Path(os.environ['GITHUB_WORKSPACE']) / 'configs/ipq60xx-6.12-wifi.config')
+          base = load(pathlib.Path(os.environ['RUNNER_TEMP']) / 'baseline.config')
+          actual = load('.config')
+          score = {None: 0, 'm': 1, 'y': 2}
+          lost = [k for k in requested if score[actual.get(k)] < score[base.get(k)]]
+          if lost:
+              raise SystemExit('Template packages lost: ' + ', '.join(sorted(lost)))
+          unavailable = sorted(requested.keys() - base.keys())
+          if unavailable:
+              print('Unavailable in both configurations (check feed drift): ' + ', '.join(unavailable))
+          PY
+      - name: Download and compile firmware
+        working-directory: openwrt
+        run: |
+          make download -j8
+          make -j"$(nproc)" || make -j1 V=s
+      - name: Verify firmware and collect artifacts
+        working-directory: openwrt
+        run: |
+          shopt -s nullglob
+          target=bin/targets/qualcommax/ipq60xx
+          images=("$target"/*qihoo_360v6*-squashfs-factory.ubi "$target"/*qihoo_360v6*-squashfs-sysupgrade.bin)
+          test "${#images[@]}" = 2
+          manifests=("$target"/*qihoo_360v6*.manifest)
+          if ((${#manifests[@]} == 0)); then
+            # LiBwrt may use a platform-wide manifest. This job builds only the V6.
+            manifests=("$target"/*-ipq60xx.manifest)
+          fi
+          test "${#manifests[@]}" = 1
+          for pkg in $REQUIRED_PACKAGES; do
+            awk -v pkg="$pkg" '$1==pkg { found=1; print } END { exit !found }' "${manifests[0]}"
+          done
+          mkdir -p "$GITHUB_WORKSPACE/firmware" "$GITHUB_WORKSPACE/optional-packages"
+          cp "${images[@]}" "${manifests[@]}" "$GITHUB_WORKSPACE/firmware/"
+          cp .config "$GITHUB_WORKSPACE/firmware/build.config"
+          git rev-parse HEAD > "$GITHUB_WORKSPACE/firmware/source-commit.txt"
+          for feed in feeds/*/.git; do
+            dir="${feed%/.git}"
+            printf '%s %s\n' "$dir" "$(git -C "$dir" rev-parse HEAD)"
+          done > "$GITHUB_WORKSPACE/firmware/feeds-commits.txt"
+          (cd "$GITHUB_WORKSPACE/firmware" && sha256sum *.ubi *.bin > sha256sums)
+          tar -czf "$GITHUB_WORKSPACE/optional-packages/Packages.tar.gz" -C bin packages targets/qualcommax/ipq60xx/packages
+      - name: Upload 360 V6 firmware
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: qihoo-360v6-nss-usb-firmware
+          path: firmware/
+          if-no-files-found: error
+      - name: Upload optional packages
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: qihoo-360v6-optional-packages
+          path: optional-packages/
+          if-no-files-found: error
