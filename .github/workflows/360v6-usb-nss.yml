@@ -58,7 +58,6 @@ jobs:
           packages 7a34fbb3596b47fd6d6438263f2d3d578c8f5c7c
           routing ea8633da9c461a9bdc62a0323439d31180762e03
           sqm_scripts_nss 4b4ed8639229be5e70cf94b73cdf7dbc09e66d5d
-          telephony 06feffc2c154993f555b43756ef7db8e58225
           video cad79c97f6aa54949a9a5846a8fb69924bc034e8
           LOCK
           ./scripts/feeds update -a
